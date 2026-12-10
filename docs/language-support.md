@@ -1,0 +1,43 @@
+# Language support model
+
+Vibesplain's language support is a capability profile, not a yes/no badge. Each repository version records what the available tooling actually did.
+
+## Capability levels
+
+| Level | Meaning | Examples of evidence |
+|---|---|---|
+| Detected | A repository file was associated with a registered language | Filename rule and content-type decision |
+| Parsed | The approved grammar produced a syntax tree | Parser and grammar version; syntax error count |
+| Structured | Definitions/import expressions were extracted | Entity kind/name/path/line ranges and extractor version |
+| Resolved | Cross-file symbols and imports resolve in the repository snapshot | Resolver rule, candidates, chosen target, unresolved alternatives |
+| Framework-aware | Framework-specific routes/handlers/injection/events were recognized | Rule/plugin identity and source evidence |
+
+Do not imply a higher level from a lower one. Tree-sitter provides broad grammar coverage, but a parsed tree does not by itself resolve runtime dispatch, reflection, dependency injection, generated code, or package behavior.
+
+## Initial grammar registry
+
+Current registry in `apps/api/vibesplain/languages/catalog.py` includes these code and system languages: Python, JavaScript, TypeScript/TSX, Java, Go, Rust, C, C++, C#, Ruby, PHP, Swift, Kotlin, Scala, Bash, PowerShell, Elixir, Erlang, Clojure, Haskell, Lua, R, Dart, Objective-C, OCaml, Perl, and Fortran.
+
+It also includes architecture and data formats: SQL, HTML, CSS/SCSS, Vue, Svelte, JSON, YAML, TOML, XML, HCL/Terraform, Dockerfile, Make, and Markdown.
+
+This 42-entry registry expresses intended parser acquisition and extension mapping. Actual parser readiness is reported by `/api/v1/languages` and depends on the build-provisioned grammar bundle. A language entry does not imply import/call resolution is implemented. Tree-sitter Language Pack has a broader ecosystem; Vibesplain deliberately chooses and provisions a reviewed subset instead of downloading parsers based on repository input.
+
+The current single-file parser caps input at 1 MB, applies a 5-second parse timeout and stops its evidence walk after 200,000 syntax nodes. It reports definitions and import expressions only when generic grammar node patterns match; the result is not a complete symbol index.
+
+## Adding a language
+
+1. Select a maintained grammar from an approved source and check its license, upstream activity, ABI, and extension collisions.
+2. Add a `LanguageSpec` with canonical grammar ID, display label, extensions, and category.
+3. Add curated detection tests for compound filenames, ambiguous suffixes, and unsupported files.
+4. Ensure the build provisions the parser and runtime loading remains cache-only.
+5. Add a parser fixture covering normal syntax, malformed syntax, Unicode, and evidence line/byte ranges.
+6. Add structural extraction only when grammar node types and name semantics are understood.
+7. Add a resolver separately and report unresolved/ambiguous candidates honestly.
+8. Update UI language coverage, docs, and analyzer versioning.
+
+## Important ambiguities
+
+- C and C++ headers can share `.h`; later detection may use project context and record confidence instead of a universal mapping.
+- `.m` can be Objective-C or MATLAB. Current registry favors Objective-C for this extension; consider content/project context before expanding support.
+- Vue/Svelte/HTML-like component files embed multiple languages. Full support requires layered parsing of template, script, and style regions with precise source-offset mapping.
+- YAML/TOML/JSON/SQL/Terraform/Dockerfile are architecture-relevant inputs, but they should be treated as configuration/data parsers, not code-call analyzers.
