@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import socket
+import ssl
 from collections import Counter
 from html.parser import HTMLParser
-from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 MAX_PAGE_BYTES = 2_000_000
 MAX_REFERENCES = 40
+REQUEST_TIMEOUT_SECONDS = 8
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 
 class _PageMarkup(HTMLParser):
@@ -68,61 +70,121 @@ class _PageMarkup(HTMLParser):
             self.text_fragments.append(value[:220])
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        return None
-
-
-def _validate_public_http_url(url: str) -> tuple[str, str]:
+def _validate_public_http_url(url: str) -> tuple[str, str, tuple[str, ...]]:
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("Enter a public http:// or https:// website URL without credentials")
     host = parsed.hostname.rstrip(".").lower()
+    if not host:
+        raise ValueError("Enter a valid public website hostname")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ValueError("Enter a valid public website hostname") from exc
     expected_port = 443 if parsed.scheme == "https" else 80
     if parsed.port is not None and parsed.port != expected_port:
         raise ValueError("Only websites on standard HTTP or HTTPS ports can be inspected")
     if host == "localhost" or host.endswith((".localhost", ".local")):
         raise ValueError("Local and private network websites cannot be inspected")
     try:
-        addresses = {item[4][0] for item in socket.getaddrinfo(host, expected_port, type=socket.SOCK_STREAM)}
+        resolved = socket.getaddrinfo(host, expected_port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError("The website hostname could not be resolved") from exc
+    addresses = tuple(dict.fromkeys(item[4][0] for item in resolved))
     if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
         raise ValueError("Only publicly reachable websites can be inspected")
     normalized = urlunparse((parsed.scheme, parsed.netloc, parsed.path or "/", "", parsed.query, ""))
-    return normalized, host
+    return normalized, host, addresses
+
+
+def _fetch_public_page(url: str) -> tuple[str, int, str | None, bytes]:
+    normalized, host, addresses = _validate_public_http_url(url)
+    parsed = urlparse(normalized)
+    port = 443 if parsed.scheme == "https" else 80
+    context = ssl.create_default_context() if parsed.scheme == "https" else None
+    if context is not None:
+        connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host,
+            port,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            context=context,
+        )
+    else:
+        connection = http.client.HTTPConnection(host, port, timeout=REQUEST_TIMEOUT_SECONDS)
+
+    last_error: OSError | None = None
+    for address in addresses:
+        raw_socket: socket.socket | None = None
+        try:
+            raw_socket = socket.create_connection((address, port), timeout=REQUEST_TIMEOUT_SECONDS)
+            connection.sock = (
+                context.wrap_socket(raw_socket, server_hostname=host)
+                if context is not None
+                else raw_socket
+            )
+            break
+        except OSError as exc:
+            if raw_socket is not None:
+                raw_socket.close()
+            last_error = exc
+    else:
+        connection.close()
+        raise ValueError("Could not fetch this public website") from last_error
+
+    try:
+        request_target = parsed.path or "/"
+        if parsed.query:
+            request_target += f"?{parsed.query}"
+        host_header = f"[{host}]" if ":" in host else host
+        if parsed.port is not None:
+            host_header += f":{parsed.port}"
+        connection.request(
+            "GET",
+            request_target,
+            headers={
+                "Accept": "text/html",
+                "Host": host_header,
+                "User-Agent": "Vibesplain-Page-Inspector/0.1",
+            },
+        )
+        response = connection.getresponse()
+        if response.status in REDIRECT_STATUSES:
+            return normalized, response.status, response.getheader("Location"), b""
+        if not 200 <= response.status < 300:
+            raise ValueError(f"Website returned HTTP {response.status}")
+        content_type = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type not in {"text/html", "application/xhtml+xml"}:
+            raise ValueError("The URL did not return an HTML page")
+        payload = response.read(MAX_PAGE_BYTES + 1)
+        if len(payload) > MAX_PAGE_BYTES:
+            raise ValueError("The page exceeds the 2 MB inspection limit")
+        return normalized, response.status, None, payload
+    except ValueError:
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        raise ValueError("Could not fetch this public website") from exc
+    finally:
+        connection.close()
 
 
 def inspect_website(url: str) -> dict[str, object]:
-    current, _ = _validate_public_http_url(url)
-    opener = build_opener(_NoRedirect())
+    current = url
     payload = b""
     for _ in range(4):
-        current, _ = _validate_public_http_url(current)
-        request = Request(current, headers={"User-Agent": "Vibesplain-Page-Inspector/0.1", "Accept": "text/html"})
-        try:
-            with opener.open(request, timeout=8) as response:
-                content_type = response.headers.get_content_type()
-                if content_type not in {"text/html", "application/xhtml+xml"}:
-                    raise ValueError("The URL did not return an HTML page")
-                payload = response.read(MAX_PAGE_BYTES + 1)
-                if len(payload) > MAX_PAGE_BYTES:
-                    raise ValueError("The page exceeds the 2 MB inspection limit")
-                break
-        except HTTPError as exc:
-            if exc.code in {301, 302, 303, 307, 308}:
-                location = exc.headers.get("Location")
-                if not location:
-                    raise ValueError("The website returned a redirect without a destination") from exc
-                current = urljoin(current, location)
-                continue
-            raise ValueError(f"Website returned HTTP {exc.code}") from exc
-        except URLError as exc:
-            raise ValueError("Could not fetch this public website") from exc
+        current, status, location, payload = _fetch_public_page(current)
+        if status in REDIRECT_STATUSES:
+            if not location:
+                raise ValueError("The website returned a redirect without a destination")
+            current = urljoin(current, location)
+            continue
+        break
     else:
         raise ValueError("The website redirected too many times")
 
-    page_url, _ = _validate_public_http_url(current)
+    page_url = current
     page = _PageMarkup(page_url)
     try:
         page.feed(payload.decode("utf-8", errors="replace"))

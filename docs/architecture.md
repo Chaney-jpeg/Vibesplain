@@ -68,7 +68,7 @@ Create common records for files, modules, packages, classes/types, functions/met
 
 ### Layer 3: language-family and language-specific semantics
 
-Use extractor adapters for symbol rules, name resolution, module paths, scopes, overloads, macros, and framework conventions. A language can advance through capability tiers independently:
+Use extractor adapters for symbol rules, name resolution, module paths, scopes, overloads, macros, and framework conventions. The current bounded flow pass extracts same-language call-name candidates for Python, JavaScript/TypeScript, Java, Go, Rust, C#, PHP, Swift, and Kotlin. Initial route-to-handler conventions cover Python decorators, Express-style JavaScript/TypeScript registrations, Spring annotations, and Go router/`HandleFunc` calls. A language can advance through capability tiers independently:
 
 1. **Recognized:** extension/name detection.
 2. **Parsed:** syntax tree and parse errors.
@@ -116,7 +116,7 @@ LLMs are optional interpreters of evidence, never the index or system of record.
 
 ## Flow and execution language
 
-MVP and early product flows are **static source-derived traces/simulations**. They are not observations of program execution. Keep static call candidates, resolver-confirmed calls, model-suggested edges, and future runtime observations as separate edge authorities. Do not merge them into one unlabeled confidence score. Any later dynamic tracing or sandbox execution requires a separate threat model and architecture review.
+MVP and early product flows are **static source-derived traces/simulations**. They are not observations of program execution. Current call edges require a unique same-language function-name candidate (preferring one in the same file); route edges cite a recognized registration convention and its handler declaration. Unresolved names, dynamic dispatch, router mounts, and generated behavior remain unknown. Keep static call candidates, resolver-confirmed calls, model-suggested edges, and future runtime observations as separate edge authorities. Do not merge them into one unlabeled confidence score. Any later dynamic tracing or sandbox execution requires a separate threat model and architecture review.
 
 ## Core API surface
 

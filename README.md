@@ -8,6 +8,7 @@ Vibesplain builds source-grounded maps of software systems so developers can exp
 
 - The React Flow workspace starts with a clearly labeled illustrative graph and can replace it with a map from a public GitHub repository or a public website page.
 - GitHub repositories are pinned to a commit SHA, bounded to a small archive and file set, parsed without executing code, and mapped to parser-observed declarations plus candidate local import edges.
+- The repository Flows view maps source files alongside route and function nodes, shows bounded excerpts of related source contents, and links files to contained routes/functions and candidate imports. It extracts static same-language call candidates across Python, JavaScript/TypeScript, Java, Go, Rust, C#, PHP, Swift, and Kotlin. Route-to-handler conventions cover Python decorators, Express-style JavaScript/TypeScript registrations, Spring Java/Kotlin annotations, and Go router/`HandleFunc` registrations; ambiguous calls and dynamic route prefixes remain unresolved.
 - Website inspection fetches one HTML response and reports headings, inline text, script references, and same-origin links. It does not execute JavaScript, fetch linked assets/pages, or observe server-side behavior.
 - The UI renders source-specific files, language counts, graph relationships, source excerpts, parser status, and relation provenance. Users can either ask an optional evidence-grounded question or use deterministic map search without a model key.
 - FastAPI exposes health, language capabilities, bounded single-file parsing, uploaded-file analysis, GitHub analysis, website inspection, and evidence-grounded assistant endpoints.
@@ -30,6 +31,7 @@ docker compose up --build
 - API health: `http://localhost:8000/health`
 - Language capabilities: `http://localhost:8000/api/v1/languages`
 - API docs: `http://localhost:8000/docs`
+- The Compose PostgreSQL port binds to localhost only; its fallback credentials are for local development and must not be used in a network-accessible deployment.
 
 To run the API directly from the repository root:
 

@@ -8,7 +8,8 @@ The map is the main work surface. The UI should feel like an engineering instrum
 
 - **Repository sidebar:** repo/version switcher; overview, flows, impact, and files navigation; language inventory and filters.
 - **Top bar:** repository and immutable commit/version, analysis health, coverage entry point, search, settings.
-- **Canvas:** interactive React Flow graph with grouped services/files, labeled edges, minimap, zoom, fit, and map-layout controls.
+- **Canvas:** interactive React Flow graph with grouped services/files, labeled edges, minimap, zoom, fit, and map-layout controls. Visible nodes fit the canvas on load and resize; manual pan and zoom remain available.
+- **Flows view:** repository-specific route, function, and source-file nodes, with bounded code excerpts shown from the selected file and explicit file-contains-route/function links plus static handler, call, and candidate import relationships. The illustrative demo is intentionally replaced by a repository-connect prompt here; it must not look like real analysis.
 - **Question composer:** asks natural-language questions, offers starter questions, and shows when the answer is based on demo/sample data.
 - **Inspector panel:** selected node/edge name, language, file and lines, evidence excerpt, extraction method, confidence, incoming/outgoing relations, and expand/open actions.
 - **Coverage view:** per-language tier, file counts, errors, exclusions, and unresolved links.

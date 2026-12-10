@@ -8,6 +8,13 @@ from time import monotonic
 from tree_sitter import Parser, Point
 from tree_sitter_language_pack import CacheMissError, LanguageNotFoundError, get_language_cache_only
 
+from vibesplain.analysis.flows import (
+    CallEvidence,
+    FlowSymbolEvidence,
+    RouteEvidence,
+    extract_flow_evidence,
+    flow_capability,
+)
 from vibesplain.languages.catalog import LanguageSpec, detect_language
 
 MAX_SOURCE_BYTES = 1_000_000
@@ -78,6 +85,10 @@ class ParseResult:
     node_types: dict[str, int]
     symbols: tuple[SymbolEvidence, ...]
     imports: tuple[ImportEvidence, ...]
+    flow_symbols: tuple[FlowSymbolEvidence, ...]
+    calls: tuple[CallEvidence, ...]
+    routes: tuple[RouteEvidence, ...]
+    flow_truncated: bool
     limitations: tuple[str, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -85,6 +96,9 @@ class ParseResult:
             **asdict(self),
             "symbols": [asdict(symbol) for symbol in self.symbols],
             "imports": [asdict(item) for item in self.imports],
+            "flow_symbols": [item.to_dict() for item in self.flow_symbols],
+            "calls": [item.to_dict() for item in self.calls],
+            "routes": [item.to_dict() for item in self.routes],
         }
 
 
@@ -195,11 +209,17 @@ def parse_source(path: str, content: str) -> ParseResult:
 
     truncated = bool(stack)
     has_errors = tree.root_node.has_error
-    limitations = ["Syntax parsing only: imports and references are not resolved across files."]
+    limitations = [
+        "Single-file syntax parsing only: imports and call targets are not resolved in this response."
+    ]
     if truncated:
         limitations.append(f"Syntax tree walk stopped at the {MAX_TREE_NODES:,}-node limit.")
     if has_errors:
         limitations.append("The syntax tree contains error or missing nodes; extracted facts may be partial.")
+
+    flow_symbols, calls, routes, flow_truncated = extract_flow_evidence(tree.root_node, source, spec.id)
+    if flow_truncated:
+        limitations.append("Static flow extraction reached a per-file evidence limit; additional relations may be omitted.")
 
     return ParseResult(
         path=safe_path,
@@ -211,6 +231,10 @@ def parse_source(path: str, content: str) -> ParseResult:
         node_types=dict(sorted(node_counts.items())),
         symbols=tuple(declarations[:2000]),
         imports=tuple(imports[:2000]),
+        flow_symbols=flow_symbols,
+        calls=calls,
+        routes=routes,
+        flow_truncated=flow_truncated,
         limitations=tuple(limitations),
     )
 
@@ -235,7 +259,8 @@ def language_capabilities() -> list[dict[str, object]]:
                 "extensions": list(spec.extensions),
                 "parser_available": available,
                 "structural_analysis": "syntax-and-generic-declarations" if available else "unavailable",
-                "resolution": "not-yet-implemented",
+                "resolution": "candidate-local-imports" if available else "unavailable",
+                "flows": flow_capability(spec.id),
             }
         )
     return results

@@ -26,6 +26,11 @@ MAX_FILE_BYTES = 1_000_000
 MAX_TOTAL_BYTES = 10_000_000
 MAX_ARCHIVE_BYTES = 25_000_000
 MAX_ARCHIVE_ENTRIES = 2_000
+MAX_REPOSITORY_FLOW_SYMBOLS = 2_000
+MAX_REPOSITORY_FLOW_ROUTES = 1_000
+MAX_REPOSITORY_FLOW_EDGES = 4_000
+MAX_REPOSITORY_FLOW_RELATION_EDGES = 1_750
+MAX_SOURCE_FILE_FLOW_EXCERPTS = 12
 GITHUB_REDIRECT_HOSTS = {"api.github.com", "codeload.github.com", "github.com"}
 IGNORED_PARTS = {
     ".git", ".hg", ".svn", "node_modules", "vendor", "dist", "build", "target",
@@ -90,6 +95,18 @@ def _resolve_local_import(importer: str, expression: str, paths: set[str]) -> st
     return None
 
 
+def _resolve_flow_symbol(
+    language: str,
+    name: str,
+    source_path: str,
+    candidates: dict[tuple[str, str], list[dict[str, object]]],
+) -> dict[str, object] | None:
+    matches = candidates.get((language, name), [])
+    same_file = [symbol for symbol in matches if symbol["path"] == source_path]
+    matches = same_file or matches
+    return matches[0] if len(matches) == 1 else None
+
+
 def analyze_files(
     files: list[tuple[str, str]],
     *,
@@ -138,8 +155,13 @@ def analyze_files(
             parse_state = str(result["parse_status"])
             symbols = result["symbols"]
             imports = result["imports"]
+            flow_symbols = result.get("flow_symbols", [])
+            calls = result.get("calls", [])
+            routes = result.get("routes", [])
+            flow_truncated = bool(result.get("flow_truncated", False))
         except (UnsupportedLanguageError, ParserUnavailableError, ValueError):
             parse_state, symbols, imports = "recognized", [], []
+            flow_symbols, calls, routes, flow_truncated = [], [], [], False
             skipped += 1
         lines = content.splitlines()
         snippet = "\n".join(lines[:12])[:700]
@@ -153,6 +175,7 @@ def analyze_files(
                 "type": "Source file" if spec.category == "source" else f"{spec.category.title()} file",
                 "language": spec.label,
                 "path": path,
+                "graph_layer": "file",
                 "lines": str(max(1, len(lines))),
                 "source_start_line": 1,
                 "source_end_line": min(12, max(1, len(lines))),
@@ -164,7 +187,16 @@ def analyze_files(
                 "limitations": result.get("limitations", []) if parse_state in ("parsed", "partial") else [],
             },
         })
-        file_results[path] = {"id": node_id, "imports": imports, "content": content}
+        file_results[path] = {
+            "id": node_id,
+            "imports": imports,
+            "content": content,
+            "language": spec.id,
+            "flow_symbols": flow_symbols,
+            "calls": calls,
+            "routes": routes,
+            "flow_truncated": flow_truncated,
+        }
 
     file_ids = {path: str(value["id"]) for path, value in file_results.items()}
     for source_path, result in file_results.items():
@@ -191,6 +223,353 @@ def analyze_files(
                     "excerpt": expression[:300],
                 },
             })
+
+    flow_nodes: list[dict[str, object]] = []
+    flow_edges: list[dict[str, object]] = []
+    flow_symbols_by_location: dict[tuple[str, int], dict[str, object]] = {}
+    flow_candidates: dict[tuple[str, str], list[dict[str, object]]] = {}
+    flow_truncated = False
+    for path, result in file_results.items():
+        language = str(result["language"])
+        if result["flow_truncated"]:
+            flow_truncated = True
+        for symbol in result["flow_symbols"]:
+            if len(flow_symbols_by_location) >= MAX_REPOSITORY_FLOW_SYMBOLS:
+                flow_truncated = True
+                break
+            start_byte = int(symbol["start_byte"])
+            symbol_id = f"symbol:{path}:{start_byte}"
+            entry: dict[str, object] = {
+                **symbol,
+                "id": symbol_id,
+                "path": path,
+                "language": language,
+            }
+            flow_symbols_by_location[(path, start_byte)] = entry
+            flow_candidates.setdefault((language, str(symbol["name"])), []).append(entry)
+        if len(flow_symbols_by_location) >= MAX_REPOSITORY_FLOW_SYMBOLS:
+            break
+
+    flow_symbol_nodes: dict[str, dict[str, object]] = {}
+    for entry in flow_symbols_by_location.values():
+        path = str(entry["path"])
+        spec = detect_language(path)
+        if spec is None:
+            continue
+        symbol_id = str(entry["id"])
+        node = {
+            "id": symbol_id,
+            "type": "service",
+            "position": {"x": 0, "y": 0},
+            "data": {
+                "title": str(entry["name"]),
+                "type": str(entry["kind"]).title(),
+                "language": spec.label,
+                "path": path,
+                "lines": f'{entry["start_line"]}–{entry["end_line"]}',
+                "source_start_line": int(entry["start_line"]),
+                "source_end_line": int(entry["end_line"]),
+                "snippet": str(entry["excerpt"]),
+                "tone": TONE_BY_CATEGORY.get(spec.category, "green"),
+                "confidence": "Parser-observed function or method declaration",
+                "parse_status": "parsed",
+                "graph_layer": "flow",
+                "flow_kind": "symbol",
+            },
+        }
+        flow_symbol_nodes[symbol_id] = node
+
+    route_node_ids: set[str] = set()
+    for path, result in file_results.items():
+        language = str(result["language"])
+        for route_index, route in enumerate(result["routes"]):
+            if len(route_node_ids) >= MAX_REPOSITORY_FLOW_ROUTES:
+                flow_truncated = True
+                break
+            method = str(route["method"])
+            route_path = str(route["path"])
+            start_line = int(route["start_line"])
+            route_id = f"route:{path}:{start_line}:{route_index}"
+            route_node_ids.add(route_id)
+            spec = detect_language(path)
+            if spec is None:
+                continue
+            route_title = f"{method} {route_path or '(router path unresolved)'}"
+            route_node = {
+                "id": route_id,
+                "type": "service",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "title": route_title,
+                    "type": "HTTP route",
+                    "language": spec.label,
+                    "path": path,
+                    "lines": str(start_line),
+                    "source_start_line": start_line,
+                    "source_end_line": start_line,
+                    "snippet": str(route["excerpt"]),
+                    "tone": TONE_BY_CATEGORY.get(spec.category, "blue"),
+                    "confidence": str(route["convention"]),
+                    "parse_status": "statically recognized",
+                    "graph_layer": "flow",
+                    "flow_kind": "route",
+                    "route_method": method,
+                    "route_path": route_path,
+                    "handler_name": str(route["handler_name"]),
+                    "limitations": [
+                        "The effective URL may include a router, group, or class prefix that is not resolved."
+                    ],
+                },
+            }
+            flow_nodes.append(route_node)
+            handler = None
+            handler_start = route.get("handler_start_byte")
+            if handler_start is not None:
+                handler = flow_symbols_by_location.get((path, int(handler_start)))
+            if handler is None:
+                handler = _resolve_flow_symbol(
+                    language,
+                    str(route["handler_name"]),
+                    path,
+                    flow_candidates,
+                )
+            if handler is None or len(flow_edges) >= MAX_REPOSITORY_FLOW_RELATION_EDGES:
+                if len(flow_edges) >= MAX_REPOSITORY_FLOW_RELATION_EDGES:
+                    flow_truncated = True
+                continue
+            flow_edges.append({
+                "id": f"route-handler:{route_id}:{handler['id']}",
+                "source": route_id,
+                "target": str(handler["id"]),
+                "label": "registers handler",
+                "markerEnd": {"type": "arrowclosed"},
+                "data": {
+                    "authority": str(route["convention"]),
+                    "resolution_status": "handler-declaration-matched",
+                    "source_path": path,
+                    "start_line": start_line,
+                    "excerpt": str(route["excerpt"])[:300],
+                },
+            })
+
+    for path, result in file_results.items():
+        language = str(result["language"])
+        for call in result["calls"]:
+            if len(flow_edges) >= MAX_REPOSITORY_FLOW_RELATION_EDGES:
+                flow_truncated = True
+                break
+            caller = flow_symbols_by_location.get((path, int(call["caller_key"])))
+            target = _resolve_flow_symbol(
+                language,
+                str(call["target_name"]),
+                path,
+                flow_candidates,
+            )
+            if caller is None or target is None:
+                continue
+            flow_edges.append({
+                "id": f'call:{path}:{call["start_byte"]}:{target["id"]}',
+                "source": str(caller["id"]),
+                "target": str(target["id"]),
+                "label": f'calls {call["target_name"]}',
+                "markerEnd": {"type": "arrowclosed"},
+                "data": {
+                    "authority": "Resolver-derived same-language name candidate",
+                    "resolution_status": "unique-symbol-name-candidate",
+                    "source_path": path,
+                    "start_line": int(call["start_line"]),
+                    "excerpt": str(call["excerpt"])[:300],
+                },
+            })
+
+    used_symbol_ids = {
+        str(edge[key])
+        for edge in flow_edges
+        for key in ("source", "target")
+        if str(edge[key]) in flow_symbol_nodes
+    }
+    source_file_paths = {
+        str(flow_symbol_nodes[symbol_id]["data"]["path"])
+        for symbol_id in used_symbol_ids
+    }
+    source_file_paths.update(
+        str(node["data"]["path"])
+        for node in flow_nodes
+        if node["data"]["flow_kind"] == "route"
+    )
+    file_nodes_by_path = {
+        path: next(node for node in nodes if node["id"] == file_ids[path])
+        for path in source_file_paths
+        if path in file_ids
+    }
+    flow_source_nodes_by_path: dict[str, dict[str, object]] = {}
+    for path, file_node in file_nodes_by_path.items():
+        flow_source_nodes_by_path[path] = {
+            **file_node,
+            "id": f"source-file:{path}",
+            "position": {"x": 0, "y": 0},
+            "data": {**file_node["data"], "graph_layer": "file", "flow_kind": "source"},
+        }
+
+    source_evidence_by_path: dict[str, list[dict[str, object]]] = {
+        path: [] for path in flow_source_nodes_by_path
+    }
+    for route_node in flow_nodes:
+        if route_node["data"]["flow_kind"] != "route":
+            continue
+        route_data = route_node["data"]
+        path = str(route_data["path"])
+        if path not in source_evidence_by_path:
+            continue
+        source_evidence_by_path[path].append({
+            "id": str(route_node["id"]),
+            "kind": "route",
+            "title": str(route_data["title"]),
+            "start_line": int(route_data["source_start_line"]),
+            "end_line": int(route_data["source_end_line"]),
+            "authority": str(route_data["confidence"]),
+            "excerpt": str(route_data["snippet"])[:300],
+        })
+    for symbol_id in sorted(used_symbol_ids):
+        symbol_node = flow_symbol_nodes[symbol_id]
+        symbol_data = symbol_node["data"]
+        path = str(symbol_data["path"])
+        if path not in source_evidence_by_path:
+            continue
+        source_evidence_by_path[path].append({
+            "id": symbol_id,
+            "kind": "symbol",
+            "title": str(symbol_data["title"]),
+            "start_line": int(symbol_data["source_start_line"]),
+            "end_line": int(symbol_data["source_end_line"]),
+            "authority": str(symbol_data["confidence"]),
+            "excerpt": str(symbol_data["snippet"])[:300],
+        })
+    for path, excerpts in source_evidence_by_path.items():
+        excerpts.sort(key=lambda excerpt: (int(excerpt["start_line"]), str(excerpt["title"])))
+        source_node = flow_source_nodes_by_path[path]
+        source_node["data"] = {
+            **source_node["data"],
+            "flow_evidence": excerpts[:MAX_SOURCE_FILE_FLOW_EXCERPTS],
+        }
+
+    for route_node in flow_nodes:
+        route_data = route_node["data"]
+        if route_data["flow_kind"] != "route":
+            continue
+        path = str(route_data["path"])
+        source_node = flow_source_nodes_by_path.get(path)
+        if source_node is None:
+            continue
+        if len(flow_edges) >= MAX_REPOSITORY_FLOW_EDGES:
+            flow_truncated = True
+            break
+        flow_edges.append({
+            "id": f"contains-route:{source_node['id']}:{route_node['id']}",
+            "source": str(source_node["id"]),
+            "target": str(route_node["id"]),
+            "label": "contains route",
+            "markerEnd": {"type": "arrowclosed"},
+            "data": {
+                "authority": "Parser-observed route location",
+                "resolution_status": "source-location",
+                "source_path": path,
+                "start_line": int(route_data["source_start_line"]),
+                "excerpt": str(route_data["snippet"])[:300],
+            },
+        })
+
+    for symbol_id in sorted(used_symbol_ids):
+        if len(flow_edges) >= MAX_REPOSITORY_FLOW_EDGES:
+            flow_truncated = True
+            break
+        symbol_node = flow_symbol_nodes[symbol_id]
+        path = str(symbol_node["data"]["path"])
+        source_node = flow_source_nodes_by_path.get(path)
+        if source_node is None:
+            continue
+        flow_edges.append({
+            "id": f"contains-symbol:{source_node['id']}:{symbol_id}",
+            "source": str(source_node["id"]),
+            "target": symbol_id,
+            "label": "contains",
+            "markerEnd": {"type": "arrowclosed"},
+            "data": {
+                "authority": "Parser-observed declaration location",
+                "resolution_status": "source-location",
+                "source_path": path,
+                "start_line": int(symbol_node["data"]["source_start_line"]),
+                "excerpt": str(symbol_node["data"]["snippet"])[:300],
+            },
+        })
+
+    file_path_by_id = {file_id: path for path, file_id in file_ids.items()}
+    for edge in edges:
+        source_path = file_path_by_id.get(str(edge["source"]))
+        target_path = file_path_by_id.get(str(edge["target"]))
+        source_node = flow_source_nodes_by_path.get(source_path or "")
+        target_node = flow_source_nodes_by_path.get(target_path or "")
+        if source_node is None or target_node is None:
+            continue
+        if len(flow_edges) >= MAX_REPOSITORY_FLOW_EDGES:
+            flow_truncated = True
+            break
+        flow_edges.append({
+            "id": f'flow-{edge["id"]}',
+            "source": str(source_node["id"]),
+            "target": str(target_node["id"]),
+            "label": "imports",
+            "markerEnd": {"type": "arrowclosed"},
+            "data": edge["data"],
+        })
+
+    used_flow_node_ids = route_node_ids | {
+        str(edge[key]) for edge in flow_edges for key in ("source", "target")
+    }
+    flow_nodes.extend(
+        node for symbol_id, node in flow_symbol_nodes.items() if symbol_id in used_flow_node_ids
+    )
+    flow_nodes.extend(flow_source_nodes_by_path.values())
+    flow_node_ids = {str(node["id"]) for node in flow_nodes}
+    flow_edges = [
+        edge
+        for edge in flow_edges
+        if str(edge["source"]) in flow_node_ids and str(edge["target"]) in flow_node_ids
+    ]
+
+    flow_outgoing: dict[str, set[str]] = {node_id: set() for node_id in flow_node_ids}
+    flow_incoming: dict[str, set[str]] = {node_id: set() for node_id in flow_node_ids}
+    for edge in flow_edges:
+        flow_outgoing[str(edge["source"])].add(str(edge["target"]))
+        flow_incoming[str(edge["target"])].add(str(edge["source"]))
+    flow_levels = {node_id: 0 for node_id in flow_node_ids if not flow_incoming[node_id]}
+    flow_queue = list(flow_levels)
+    while flow_queue:
+        current = flow_queue.pop(0)
+        for target in flow_outgoing[current]:
+            if target not in flow_levels:
+                flow_levels[target] = flow_levels[current] + 1
+                flow_queue.append(target)
+    flow_rows: Counter[int] = Counter()
+    for node in flow_nodes:
+        node_id = str(node["id"])
+        level = min(flow_levels.get(node_id, 0), 8)
+        row = flow_rows[level]
+        flow_rows[level] += 1
+        node["position"] = {"x": level * 275 + 25, "y": row * 130 + 25}
+    flow_languages = sorted(
+        {
+            spec.label
+            for path, result in file_results.items()
+            if result["calls"] or result["routes"]
+            if (spec := detect_language(path)) is not None
+        }
+    )
+    flow_summary = (
+        f"Static flow syntax was extracted for {', '.join(flow_languages)}."
+        if flow_languages
+        else "No static flow syntax evidence was extracted from the analyzed files."
+    )
 
     # Arrange dependency roots left-to-right; unresolved cycles fall into the final layer.
     outgoing: dict[str, set[str]] = {node_id: set() for node_id in file_ids.values()}
@@ -222,11 +601,21 @@ def analyze_files(
         "snapshot_id": hashlib.sha256(digest_material.encode()).hexdigest()[:24],
         "nodes": nodes,
         "edges": edges,
+        "flow_nodes": flow_nodes,
+        "flow_edges": flow_edges,
+        "flow_coverage": (
+            f"{flow_summary} Static call edges are unique same-language name candidates. "
+            "Ambiguous or unresolved targets are not linked; route prefixes and dynamic dispatch may be unknown."
+        ),
+        "flow_evidence_truncated": flow_truncated,
         "files_analyzed": len(normalized),
         "files_with_parser_gaps": skipped,
         "unsupported_files_excluded": unsupported_files_excluded,
         "language_counts": dict(sorted(languages.items())),
-        "coverage": "Static syntax and import evidence. Import edges are local candidates and may be unresolved or ambiguous.",
+        "coverage": (
+            "Static syntax, import, route, and call evidence. Import edges are local candidates; "
+            "route/call flows are source-derived approximations, never runtime traces."
+        ),
         "execution_observed": False,
     }
 

@@ -24,6 +24,24 @@ This 42-entry registry expresses intended parser acquisition and extension mappi
 
 The current single-file parser caps input at 1 MB, applies a 5-second parse timeout and stops its evidence walk after 200,000 syntax nodes. It reports definitions and import expressions only when generic grammar node patterns match; the result is not a complete symbol index.
 
+## Static flow extraction
+
+The repository graph has a separate Flows view. It creates source-backed route and function/method nodes, adds contextual file nodes with bounded excerpts of the related route/function contents, and links files to those contents and candidate imports; it never executes imported code. The source-file nodes are contextual copies for this view, so they do not replace the overview map's file nodes.
+
+| Languages | Call syntax patterns | Route-to-handler conventions |
+|---|---|---|
+| Python | `call` expressions | FastAPI/Flask-style `@router.get/post/...` and `route` decorators |
+| JavaScript, TypeScript, TSX | `call_expression` | Express-style `app`/`router` HTTP verb calls with a named handler |
+| Java, Kotlin | `method_invocation` / `call_expression` | Spring `@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping`, and `@RequestMapping` annotations |
+| Go | `call_expression` | Gin-style router verb calls and `net/http` `HandleFunc` registrations |
+| Rust, C#, PHP, Swift | Registered call-expression patterns | Not yet framework-aware |
+
+Call edges are emitted only when a call's final name uniquely matches an extracted function or method in the same language. A same-file match takes precedence; otherwise, only one repository-wide match is accepted. This is a conservative name-based candidate, not proof of dispatch: receiver types, overloads, imports, aliases, dynamic calls, macros, and external packages are not resolved. Ambiguous or unmatched calls are omitted rather than guessed.
+
+Route nodes preserve literal route text and decorator/annotation/registration evidence. Handler links are marked with the framework convention that produced them. Router mounts, class-level prefixes, generated routes, dynamic paths, and callback expressions that are not named symbols are not resolved. In particular, an empty route path stays empty and is labeled as having an unresolved effective path; it is not silently rewritten to `/`.
+
+The API reports per-language call-pattern and route-convention capability at `/api/v1/languages`. Repository responses report flow coverage and whether evidence limits truncated extraction. Static flows are approximations, never runtime traces.
+
 ## Adding a language
 
 1. Select a maintained grammar from an approved source and check its license, upstream activity, ABI, and extension collisions.

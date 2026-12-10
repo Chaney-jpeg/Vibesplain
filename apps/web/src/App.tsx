@@ -27,6 +27,20 @@ type DemoNodeData = {
   parse_status?: string;
   source_start_line?: number;
   source_end_line?: number;
+  graph_layer?: "file" | "flow";
+  flow_kind?: "symbol" | "route" | "source";
+  route_method?: string;
+  route_path?: string;
+  handler_name?: string;
+  flow_evidence?: Array<{
+    id: string;
+    kind: "route" | "symbol";
+    title: string;
+    start_line: number;
+    end_line: number;
+    authority: string;
+    excerpt: string;
+  }>;
   symbols?: Array<{ kind: string; name: string; start_line: number; end_line: number; excerpt?: string }>;
   limitations?: string[];
   headings?: string[];
@@ -63,6 +77,7 @@ const initialEdges: EvidenceEdge[] = [
 ];
 
 const nodeTypes: NodeTypes = { service: ServiceNode };
+const MAP_FIT_OPTIONS = { padding: 0.08, maxZoom: 5 };
 const starterQuestions = [
   "What happens after checkout?",
   "How does sign-in reach order creation?",
@@ -71,7 +86,13 @@ const starterQuestions = [
 type LanguageCapabilities = {
   registered_count: number;
   parser_ready_count: number;
-  languages: Array<{ id: string; label: string; parser_available: boolean; resolution: string }>;
+  languages: Array<{
+    id: string;
+    label: string;
+    parser_available: boolean;
+    resolution: string;
+    flows?: { call_extraction: boolean; call_target_resolution: string; route_patterns: string[] };
+  }>;
 };
 type FileParseResult = {
   language: string;
@@ -92,6 +113,10 @@ type AnalysisGraph = {
   unsupported_files_excluded: number;
   language_counts: Record<string, number>;
   coverage: string;
+  flow_nodes?: DemoNode[];
+  flow_edges?: EvidenceEdge[];
+  flow_coverage?: string;
+  flow_evidence_truncated?: boolean;
   execution_observed: boolean;
 };
 type AssistantCitation = {
@@ -130,7 +155,11 @@ function isAnalysisGraph(value: unknown): value is AnalysisGraph {
     typeof graph.language_counts !== "object" ||
     Array.isArray(graph.language_counts) ||
     typeof graph.coverage !== "string" ||
-    typeof graph.execution_observed !== "boolean"
+    typeof graph.execution_observed !== "boolean" ||
+    (graph.flow_nodes !== undefined && !Array.isArray(graph.flow_nodes)) ||
+    (graph.flow_edges !== undefined && !Array.isArray(graph.flow_edges)) ||
+    (graph.flow_coverage !== undefined && typeof graph.flow_coverage !== "string") ||
+    (graph.flow_evidence_truncated !== undefined && typeof graph.flow_evidence_truncated !== "boolean")
   ) return false;
 
   const nodeIds = new Set<string>();
@@ -145,7 +174,7 @@ function isAnalysisGraph(value: unknown): value is AnalysisGraph {
     ) return false;
     nodeIds.add(node.id);
   }
-  return graph.edges.every((edge) =>
+  const validFileEdges = graph.edges.every((edge) =>
     Boolean(
       edge &&
       typeof edge.id === "string" &&
@@ -155,6 +184,29 @@ function isAnalysisGraph(value: unknown): value is AnalysisGraph {
       nodeIds.has(edge.target),
     ),
   );
+  const parsedFlowNodes = graph.flow_nodes ?? [];
+  const validFlowNodes = parsedFlowNodes.every((node) =>
+    Boolean(
+      node &&
+      typeof node.id === "string" &&
+      typeof node.data?.title === "string" &&
+      typeof node.data?.path === "string" &&
+      typeof node.data?.snippet === "string",
+    ),
+  );
+  if (!validFlowNodes) return false;
+  const flowNodeIds = new Set(parsedFlowNodes.map((node) => node.id));
+  const validFlowEdges = (graph.flow_edges ?? []).every((edge) =>
+    Boolean(
+      edge &&
+      typeof edge.id === "string" &&
+      typeof edge.source === "string" &&
+      flowNodeIds.has(edge.source) &&
+      typeof edge.target === "string" &&
+      flowNodeIds.has(edge.target),
+    ),
+  );
+  return validFileEdges && validFlowNodes && validFlowEdges;
 }
 
 function isAssistantAnswer(value: unknown): value is AssistantAnswer {
@@ -176,6 +228,68 @@ function isAssistantAnswer(value: unknown): value is AssistantAnswer {
     Array.isArray(answer.focused_node_ids) &&
     answer.focused_node_ids.every((id) => typeof id === "string")
   );
+}
+
+function flowCapabilitySummary(capabilities: LanguageCapabilities | null): string {
+  if (!capabilities) return "Per-language flow capability details are unavailable.";
+  const supported = capabilities.languages
+    .filter((language) => language.flows?.call_extraction || language.flows?.route_patterns.length)
+    .map((language) => {
+      const routes = language.flows?.route_patterns ?? [];
+      return `${language.label}: calls${routes.length ? ` + ${routes.join(", ")}` : ""}`;
+    });
+  return supported.length
+    ? `Static flow patterns: ${supported.join("; ")}.`
+    : "No static flow patterns are available in this API process.";
+}
+
+function assistantEvidenceGraph(analysis: AnalysisGraph, question: string) {
+  const terms = question.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter((term) => term.length > 2);
+  const scoreNode = (node: DemoNode) => {
+    const text = `${node.data.title} ${node.data.path} ${node.data.snippet} ${node.data.handler_name ?? ""}`.toLowerCase();
+    return terms.reduce((score, term) => score + (text.includes(term) ? 1 : 0), 0);
+  };
+  const flowNodeById = new Map((analysis.flow_nodes ?? []).map((node) => [node.id, node]));
+  const scoreEdge = (edge: EvidenceEdge) => {
+    const source = flowNodeById.get(edge.source);
+    const target = flowNodeById.get(edge.target);
+    return (source ? scoreNode(source) : 0) + (target ? scoreNode(target) : 0);
+  };
+  const selectedFlowIds = new Set<string>();
+  const orderedFlowEdges = [...(analysis.flow_edges ?? [])].sort((a, b) => scoreEdge(b) - scoreEdge(a));
+  for (const edge of orderedFlowEdges) {
+    const newIds = [edge.source, edge.target].filter((id) => !selectedFlowIds.has(id));
+    if (selectedFlowIds.size + newIds.length <= 50) {
+      newIds.forEach((id) => selectedFlowIds.add(id));
+    }
+  }
+  const remainingFlowNodes = [...(analysis.flow_nodes ?? [])]
+    .filter((node) => !selectedFlowIds.has(node.id))
+    .sort((a, b) => scoreNode(b) - scoreNode(a));
+  for (const node of remainingFlowNodes) {
+    if (selectedFlowIds.size >= 50) break;
+    selectedFlowIds.add(node.id);
+  }
+
+  const selectedFlowNodes = [...selectedFlowIds]
+    .map((id) => flowNodeById.get(id))
+    .filter((node): node is DemoNode => Boolean(node));
+  const flowSourcePaths = new Set(
+    selectedFlowNodes
+      .filter((node) => node.data.flow_kind === "source")
+      .map((node) => node.data.path),
+  );
+  const fileCapacity = Math.max(0, 250 - selectedFlowNodes.length);
+  const selectedFileNodes = [...analysis.nodes]
+    .filter((node) => !flowSourcePaths.has(node.data.path))
+    .sort((a, b) => scoreNode(b) - scoreNode(a))
+    .slice(0, fileCapacity);
+  const nodes = [...selectedFileNodes, ...selectedFlowNodes];
+  const nodeIds = new Set(nodes.map((node) => node.id));
+  const edges = [...analysis.edges, ...orderedFlowEdges]
+    .filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target))
+    .slice(0, 500);
+  return { nodes, edges };
 }
 
 async function responseError(response: Response): Promise<string> {
@@ -211,6 +325,8 @@ function ServiceNode({ data }: NodeProps<DemoNode>) {
 function App() {
   const [graphNodes, setGraphNodes] = useState<DemoNode[]>(initialNodes);
   const [graphEdges, setGraphEdges] = useState<EvidenceEdge[]>(initialEdges);
+  const [flowNodes, setFlowNodes] = useState<DemoNode[]>([]);
+  const [flowEdges, setFlowEdges] = useState<EvidenceEdge[]>([]);
   const [sourceLabel, setSourceLabel] = useState("acme / commerce-platform");
   const [sourceKind, setSourceKind] = useState("demo");
   const [coverage, setCoverage] = useState("Illustrative sample data");
@@ -250,7 +366,7 @@ function App() {
     const observer = new ResizeObserver(() => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
-        void flowInstanceRef.current?.fitView({ padding: 0.12, maxZoom: 3 });
+        void flowInstanceRef.current?.fitView(MAP_FIT_OPTIONS);
       });
     });
     observer.observe(canvas);
@@ -274,34 +390,43 @@ function App() {
     ]),
   );
   const languages = ["All languages", ...Object.keys(languageCounts)];
+  const flowViewSelected = activeView === "Flows";
+  const flowViewActive = activeView === "Flows" && sourceKind !== "demo";
+  const demoFlowView = flowViewSelected && sourceKind === "demo";
+  const flowApiUnavailable = Boolean(analysis && sourceKind !== "website" && analysis.flow_nodes === undefined);
+  const activeNodes = demoFlowView ? [] : flowViewActive ? flowNodes : graphNodes;
+  const activeEdges = demoFlowView ? [] : flowViewActive ? flowEdges : graphEdges;
+  const allEvidenceNodes = [...graphNodes, ...flowNodes];
+  const allEvidenceEdges = [...graphEdges, ...flowEdges];
 
   const focusIds = useMemo(() => {
     if (questionMatches) return questionMatches;
     if (activeView === "Overview" || !answerTitle) return null;
     if (activeView === "Flows") {
+      if (sourceKind !== "demo") return null;
       const linked = new Set<string>();
       for (const edge of graphEdges) { linked.add(edge.source); linked.add(edge.target); }
       return linked;
     }
     return new Set(graphNodes.map((node) => node.id).filter((id) => graphEdges.some((edge) => edge.target === id)));
-  }, [activeView, answerTitle, graphEdges, graphNodes, questionMatches]);
+  }, [activeView, answerTitle, graphEdges, graphNodes, questionMatches, sourceKind]);
 
-  const visibleNodes = useMemo(() => graphNodes.filter((node) => {
+  const visibleNodes = useMemo(() => activeNodes.filter((node) => {
     const languageMatches = languageFilter === "All languages" || node.data.language === languageFilter;
     const focusMatches = !focusIds || focusIds.has(node.id);
     return languageMatches && focusMatches;
-  }), [graphNodes, languageFilter, focusIds]);
+  }), [activeNodes, languageFilter, focusIds]);
   const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((node) => node.id)), [visibleNodes]);
-  const visibleEdges = useMemo(() => graphEdges.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target)), [graphEdges, visibleNodeIds]);
-  const selectedNode = graphNodes.find((node) => node.id === selectedNodeId) ?? graphNodes[0] ?? initialNodes[3];
-  const selectedEdge = graphEdges.find((edge) => edge.id === selectedEdgeId);
+  const visibleEdges = useMemo(() => activeEdges.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target)), [activeEdges, visibleNodeIds]);
+  const selectedNode = activeNodes.find((node) => node.id === selectedNodeId) ?? activeNodes[0] ?? graphNodes[0] ?? initialNodes[3];
+  const selectedEdge = activeEdges.find((edge) => edge.id === selectedEdgeId);
 
   function focusQuestion(rawValue: string) {
     const value = rawValue.trim();
     if (!value) return;
     const stopWords = new Set(["what", "when", "where", "which", "does", "this", "that", "with", "from", "after", "into", "about", "show", "trace", "happens"]);
     const terms = value.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter((term) => term.length > 2 && !stopWords.has(term));
-    const matchingNodes = graphNodes.filter((node) => {
+    const matchingNodes = allEvidenceNodes.filter((node) => {
       const searchable = [
         node.data.title,
         node.data.path,
@@ -311,9 +436,10 @@ function App() {
       ].join(" ").toLowerCase();
       return terms.some((term) => searchable.includes(term));
     });
+    const matchingFlowNodes = matchingNodes.filter((node) => node.data.graph_layer === "flow");
     setAnswerTitle(value);
     setSelectedEdgeId(null);
-    setActiveView("Overview");
+    setActiveView(matchingFlowNodes.length > 0 ? "Flows" : "Overview");
     if (matchingNodes.length === 0) {
       setQuestionMatches(new Set());
       setNotice("No matching file or symbol evidence was found. This deterministic map search does not generate an AI answer.");
@@ -321,16 +447,19 @@ function App() {
     }
     const matches = new Set(matchingNodes.map((node) => node.id));
     const focused = new Set(matches);
-    for (const edge of graphEdges) {
+    for (const edge of allEvidenceEdges) {
       if (matches.has(edge.source) || matches.has(edge.target)) {
         focused.add(edge.source);
         focused.add(edge.target);
       }
     }
+    setSelectedNodeId(matchingFlowNodes[0]?.id ?? matchingNodes[0].id);
     setQuestionMatches(focused);
     setNotice(sourceKind === "demo"
       ? "Showing matching demo nodes and their adjacent links. This is not repository analysis."
-      : "Showing matching source files and adjacent recorded relationships. No model-generated claims are used.");
+      : matchingFlowNodes.length
+        ? "Showing matching static route/call evidence and adjacent source relationships. No runtime execution is shown."
+        : "Showing matching source files and adjacent recorded relationships. No model-generated claims are used.");
   }
 
   function submitQuestion(event: FormEvent<HTMLFormElement>) {
@@ -368,6 +497,7 @@ function App() {
     setAnswerTitle("");
     setQuestionMatches(null);
     try {
+      const evidenceGraph = assistantEvidenceGraph(analysis, value);
       const response = await fetch("/api/v1/assistant/ask", {
         method: "POST",
         cache: "no-store",
@@ -379,8 +509,8 @@ function App() {
           question: value,
           source_kind: analysis.source.kind,
           source_label: analysis.source.label,
-          nodes: analysis.nodes,
-          edges: analysis.edges,
+          nodes: evidenceGraph.nodes,
+          edges: evidenceGraph.edges,
         }),
       });
       if (!response.ok) {
@@ -393,9 +523,9 @@ function App() {
       }
       const result: unknown = await response.json();
       if (!isAssistantAnswer(result)) throw new Error("The assistant returned an invalid answer.");
-      const graphNodeIds = new Set(graphNodes.map((node) => node.id));
+      const graphNodeIds = new Set(allEvidenceNodes.map((node) => node.id));
       const citations = result.citations.filter((citation) => {
-        const node = graphNodes.find((item) => item.id === citation.node_id);
+        const node = allEvidenceNodes.find((item) => item.id === citation.node_id);
         return node?.data.path === citation.path;
       });
       const focusIds = new Set(
@@ -471,7 +601,13 @@ function App() {
     setSelectedEdgeId(null);
     setAnswerTitle("");
     setQuestionMatches(null);
-    setNotice(view === "Flows" ? "Illustrative static flow preview—not a runtime trace." : "");
+    setNotice(view !== "Flows" ? "" : sourceKind === "demo"
+      ? "Connect a GitHub repository to see real source-file, route, and function connections; the demo graph is not analyzed."
+      : sourceKind === "website"
+        ? "Website inspection contains page markup only; it cannot provide source-code route or call flows."
+        : flowApiUnavailable
+          ? "The running API response does not include static-flow analysis. Restart the API from the current Vibesplain source."
+        : `${flowNodes.length} route/function nodes and ${flowEdges.length} static relations. ${analysis?.flow_coverage ?? "No flow extraction details were returned."}${analysis?.flow_evidence_truncated ? " Some flow evidence was omitted by analysis limits." : ""}`);
   }
 
   function selectLanguage(language: string) {
@@ -481,7 +617,7 @@ function App() {
       setSelectedNodeId("orders");
       return;
     }
-    const match = graphNodes.find((node) => node.data.language === language);
+    const match = (flowViewActive ? flowNodes : graphNodes).find((node) => node.data.language === language);
     if (match) setSelectedNodeId(match.id);
   }
 
@@ -507,6 +643,8 @@ function App() {
       setAnalysis(result);
       setGraphNodes(result.nodes);
       setGraphEdges(result.edges);
+      setFlowNodes(result.flow_nodes ?? []);
+      setFlowEdges(result.flow_edges ?? []);
       setSourceLabel(result.source.label);
       setSourceKind(result.source.kind);
       setCoverage(result.coverage);
@@ -583,45 +721,51 @@ function App() {
         <div className="content">
           {sourceKind === "demo" ? <div className="demo-banner"><span>✳</span><div><b>Example workspace</b><small>This multi-language graph is illustrative sample data, not an analyzed repository.</small></div><button onClick={() => setConnectOpen(true)}>Connect a source <span>→</span></button></div> : <div className="demo-banner connected-banner"><span>◉</span><div><b>{sourceKind === "website" ? "Single-page website inspection" : "Repository snapshot analyzed"}</b><small>{sourceKind === "website" ? "Only fetched HTML markup is observed; scripts were not executed and backend behavior is not visible." : "Static source evidence only. Imported code and dependency scripts were never executed."}</small></div><button onClick={() => setConnectOpen(true)}>Change source <span>→</span></button></div>}
 
-          <div className="title-row"><div><div className="eyebrow">SYSTEM MAP <span>·</span> {graphNodes.length} {sourceKind === "demo" ? "EXAMPLE COMPONENTS" : sourceKind === "website" ? "OBSERVED PAGE ELEMENTS" : "SOURCE FILES"}</div><h1>{sourceKind === "demo" ? "Understand the whole system." : sourceLabel}</h1><p className="lede">{sourceKind === "website" ? "Explore page markup observations and same-origin links; this is not browser execution." : sourceKind === "demo" ? "Explore an example commerce flow across services, languages, and data stores." : "Explore parser evidence and candidate local import relationships from this immutable source snapshot."}</p></div><button className="version-button" onClick={() => setNotice(analysis?.source.revision ? `Pinned GitHub revision ${analysis.source.revision}.` : "Only the current in-memory analysis is available; version history is not persisted.")}>◷ <span>Version history</span></button></div>
+          <div className="title-row"><div><div className="eyebrow">{flowViewSelected ? "STATIC FLOWS" : "SYSTEM MAP"} <span>·</span> {flowViewSelected ? demoFlowView ? "REPOSITORY REQUIRED" : `${flowNodes.length} MAP NODES` : `${graphNodes.length} ${sourceKind === "demo" ? "EXAMPLE COMPONENTS" : sourceKind === "website" ? "OBSERVED PAGE ELEMENTS" : "SOURCE FILES"}`}</div><h1>{sourceKind === "demo" ? "Understand the whole system." : sourceLabel}</h1><p className="lede">{demoFlowView ? "The demo graph is illustrative, not analyzed. Connect a GitHub repository to see real source files, routes, and function calls." : flowViewActive ? flowApiUnavailable ? "The running API response does not include static-flow analysis. Restart the API from the current Vibesplain source." : `${analysis?.flow_coverage ?? "No static flow evidence was returned."} These are source-derived candidates, not runtime traces.` : sourceKind === "website" ? "Explore page markup observations and same-origin links; this is not browser execution." : sourceKind === "demo" ? "Explore an example commerce flow across services, languages, and data stores." : "Explore parser evidence and candidate local import relationships from this immutable source snapshot."}</p></div><button className="version-button" onClick={() => setNotice(analysis?.source.revision ? `Pinned GitHub revision ${analysis.source.revision}.` : "Only the current in-memory analysis is available; version history is not persisted.")}>◷ <span>Version history</span></button></div>
 
-          <div className="stats-row"><div className="stat"><span className="stat-icon violet">▤</span><div><b>{Object.keys(languageCounts).length}</b><small>languages shown</small></div></div><div className="stat"><span className="stat-icon blue">⌘</span><div><b>{sourceKind === "demo" ? graphNodes.length : analysis?.files_analyzed ?? graphNodes.length}</b><small>{sourceKind === "demo" ? "sample components" : "files analyzed"}</small></div></div><div className="stat"><span className="stat-icon green">⌁</span><div><b>{graphEdges.length}</b><small>{sourceKind === "demo" ? "illustrative links" : "observed relations"}</small></div></div><div className="analysis-status"><span className="status-dot"/> {sourceKind === "demo" ? "Example only" : sourceKind === "website" ? "Markup observations" : `${analysis?.files_with_parser_gaps ?? 0} parser gaps`} <span className="status-divider">·</span> <button onClick={() => setNotice(sourceKind === "demo" ? (capabilities ? `${capabilities.parser_ready_count} of ${capabilities.registered_count} registered grammars are available in this API process. This demo map is not parsed.` : "Language parser status is unavailable. Start the API to read the installed grammar catalog.") : `${coverage} ${analysis?.unsupported_files_excluded ? `${analysis.unsupported_files_excluded} unsupported files were excluded.` : ""}`)}>Coverage details</button></div></div>
+          <div className="stats-row"><div className="stat"><span className="stat-icon violet">▤</span><div><b>{Object.keys(languageCounts).length}</b><small>languages shown</small></div></div><div className="stat"><span className="stat-icon blue">⌘</span><div><b>{sourceKind === "demo" ? graphNodes.length : analysis?.files_analyzed ?? graphNodes.length}</b><small>{sourceKind === "demo" ? "sample components" : "files analyzed"}</small></div></div><div className="stat"><span className="stat-icon green">⌁</span><div><b>{activeEdges.length}</b><small>{sourceKind === "demo" ? "illustrative links" : flowViewActive ? "static flow relations" : "static relations"}</small></div></div><div className="analysis-status"><span className="status-dot"/> {sourceKind === "demo" ? "Example only" : sourceKind === "website" ? "Markup observations" : `${analysis?.files_with_parser_gaps ?? 0} parser gaps`} <span className="status-divider">·</span> <button onClick={() => setNotice(sourceKind === "demo" ? `${capabilities ? `${capabilities.parser_ready_count} of ${capabilities.registered_count} registered grammars are available in this API process.` : "Language parser status is unavailable."} ${flowCapabilitySummary(capabilities)} This demo map is not parsed.` : `${coverage} ${analysis?.unsupported_files_excluded ? `${analysis.unsupported_files_excluded} unsupported files were excluded.` : ""} ${analysis?.flow_coverage ?? ""}${analysis?.flow_evidence_truncated ? " Some flow evidence was omitted by analysis limits." : ""} ${flowCapabilitySummary(capabilities)}`)}>Coverage details</button></div></div>
 
           <section className="map-card">
             <div className="map-toolbar"><div className="map-tabs"><button onClick={() => selectView("Overview")} className={activeView === "Overview" ? "active-tab" : ""}>System map</button><button onClick={() => selectView("Flows")} className={activeView === "Flows" ? "active-tab" : ""}>Flows</button><button onClick={() => selectView("Impact")} className={activeView === "Impact" ? "active-tab" : ""}>Impact</button></div><div className="map-controls-label">Drag to explore <span>·</span> Scroll to zoom</div></div>
             <div className="graph-layout">
               <div ref={mapCanvasRef} className="map-canvas" aria-label={`Interactive ${sourceKind} architecture map`}>
-                <ReactFlow key={`${sourceKind}:${analysis?.snapshot_id ?? sourceLabel}:${visibleNodes.map((node) => node.id).join("|")}`} nodes={visibleNodes} edges={visibleEdges} nodeTypes={nodeTypes} fitView fitViewOptions={{ padding: 0.12, maxZoom: 3 }} minZoom={0.2} maxZoom={3} nodesConnectable={false} onInit={(instance) => { flowInstanceRef.current = instance; }} onNodeClick={(_, node) => { setSelectedNodeId(node.id); setSelectedEdgeId(null); setParseResult(null); setParseError(""); }} onEdgeClick={(_, edge) => setSelectedEdgeId(edge.id)} proOptions={{ hideAttribution: true }}>
+                <ReactFlow key={`${sourceKind}:${analysis?.snapshot_id ?? sourceLabel}:${visibleNodes.map((node) => node.id).join("|")}`} nodes={visibleNodes} edges={visibleEdges} nodeTypes={nodeTypes} fitView fitViewOptions={MAP_FIT_OPTIONS} minZoom={flowViewActive ? 0.05 : 0.2} maxZoom={MAP_FIT_OPTIONS.maxZoom} nodesConnectable={false} onInit={(instance) => { flowInstanceRef.current = instance; }} onNodeClick={(_, node) => { setSelectedNodeId(node.id); setSelectedEdgeId(null); setParseResult(null); setParseError(""); }} onEdgeClick={(_, edge) => setSelectedEdgeId(edge.id)} proOptions={{ hideAttribution: true }}>
                   <Background color="#343c36" gap={19} size={1} />
                   <Controls showInteractive={false} />
                   <MiniMap pannable zoomable nodeColor={(node) => (node.data as DemoNodeData).tone === "blue" ? "#83b7de" : "#8cba9a"} maskColor="rgb(13 17 14 / 72%)" />
                 </ReactFlow>
-                <div className="canvas-caption"><span className="legend-dot"/> {sourceKind === "demo" ? "Illustrative relationships" : sourceKind === "website" ? "Markup observations only" : "Static parser/import evidence"} <span className="legend-line"/> Click a node or edge to inspect</div>
+                {demoFlowView && <div className="flow-empty-state"><b>Source flows need a repository</b><span>Connect a repository to map files, endpoints, and function calls.</span><button onClick={() => setConnectOpen(true)}>Connect a repository →</button></div>}
+                <div className="canvas-caption"><span className="legend-dot"/> {demoFlowView ? "No repository snapshot analyzed" : sourceKind === "demo" ? "Illustrative relationships" : flowApiUnavailable ? "Restart the API to load static-flow analysis" : flowViewActive && sourceKind === "website" ? "Website markup does not expose source-code flows" : sourceKind === "website" ? "Markup observations only" : flowViewActive ? "Source files + static route/call candidates · not runtime traces" : "Static parser/import evidence"} <span className="legend-line"/> {demoFlowView ? "Connect a source to continue" : "Click a node or edge to inspect"}</div>
               </div>
               <aside className="inspector">
-                {selectedEdge ? <>
+                {demoFlowView ? <>
+                  <div className="inspector-eyebrow">SOURCE MAP</div>
+                  <div className="selected-type">Repository analysis needed</div>
+                  <h2>Connect a repository</h2>
+                  <p className="inspector-description">The sample workspace has no source evidence. Analyze a GitHub snapshot to see file nodes linked to route and function nodes.</p>
+                  <div className="inspector-links"><button onClick={() => setConnectOpen(true)}>＋ &nbsp; Connect a repository</button></div>
+                </> : selectedEdge ? <>
                   <div className="inspector-eyebrow">RELATIONSHIP <button onClick={() => setSelectedEdgeId(null)}>×</button></div>
                   <h2>{String(selectedEdge.label ?? "Connection")}</h2>
                   <p className="inspector-description">{selectedEdge.source} <span>→</span> {selectedEdge.target}</p>
-                  <div className="evidence-card"><div className="evidence-label"><span>◉</span> Relation provenance</div><b>{selectedEdge.data?.authority ?? "Illustrative sample"}</b><p>{selectedEdge.data?.excerpt ?? (sourceKind === "demo" ? "This edge demonstrates the UI only. It is not extracted from source code." : "This relationship was observed in the inspected source or page markup.")}</p>{selectedEdge.data?.source_path && <p>{selectedEdge.data.source_path}{selectedEdge.data.start_line ? `:${selectedEdge.data.start_line}` : ""}</p>}</div>
+                  <div className="evidence-card"><div className="evidence-label"><span>◉</span> Relation provenance</div><b>{selectedEdge.data?.authority ?? "Illustrative sample"}</b><p>{selectedEdge.data?.excerpt ?? (sourceKind === "demo" ? "This edge demonstrates the UI only. It is not extracted from source code." : "This relationship is a static source-derived candidate, not an observed runtime event.")}</p>{selectedEdge.data?.source_path && <p>{selectedEdge.data.source_path}{selectedEdge.data.start_line ? `:${selectedEdge.data.start_line}` : ""}</p>}</div>
                   {sourceKind === "demo" && <div className="inspector-note">This sample relationship is illustrative, not extracted from source.</div>}
                 </> : <>
-                  <div className="inspector-eyebrow">COMPONENT DETAILS <button aria-label="More component actions">···</button></div>
+                  <div className="inspector-eyebrow">{selectedNode.data.flow_kind === "source" ? "SOURCE FILE" : selectedNode.data.graph_layer === "flow" ? "FLOW EVIDENCE" : "COMPONENT DETAILS"} <button aria-label="More component actions">···</button></div>
                   <div className="selected-type">{selectedNode.data.type}</div>
                   <h2>{selectedNode.data.title}</h2>
                   <div className="detail-tags"><span className={`language-pill ${selectedNode.data.tone}`}>{selectedNode.data.language}</span><span className="sample-pill">{sourceKind === "demo" ? "Demo" : selectedNode.data.parse_status ?? (sourceKind === "website" ? "Markup observed" : "Evidence")}</span></div>
-                  <div className="source-location"><span>⌘</span><div><small>{sourceKind === "website" ? "OBSERVED PAGE" : "SOURCE LOCATION"}</small><b>{selectedNode.data.path}</b><small>{sourceKind === "demo" ? `Lines ${selectedNode.data.lines}` : selectedNode.data.source_start_line ? `Excerpt lines ${selectedNode.data.source_start_line}–${selectedNode.data.source_end_line}` : "Page/source excerpt"}</small></div></div>
-                  <div className="inspector-section-title">{sourceKind === "demo" ? "EXAMPLE SOURCE" : "SOURCE EVIDENCE"}</div>
-                  <pre className="code-preview"><code>{selectedNode.data.snippet}</code></pre>
+                  <div className="source-location"><span>⌘</span><div><small>{sourceKind === "website" ? "OBSERVED PAGE" : "SOURCE LOCATION"}</small><b>{selectedNode.data.path}</b><small>{sourceKind === "demo" ? `Lines ${selectedNode.data.lines}` : selectedNode.data.flow_kind === "source" ? `${selectedNode.data.lines} lines in file` : selectedNode.data.source_start_line ? `Excerpt lines ${selectedNode.data.source_start_line}–${selectedNode.data.source_end_line}` : "Page/source excerpt"}</small></div></div>
+                  {selectedNode.data.flow_kind === "source" && selectedNode.data.flow_evidence?.length ? <div className="flow-content-list"><div className="inspector-section-title">CONTENTS IN THIS FLOW</div>{selectedNode.data.flow_evidence.map((evidence) => <section className="flow-content-item" key={evidence.id}><div className="flow-content-heading"><b>{evidence.title}</b><small>Lines {evidence.start_line}–{evidence.end_line} · {evidence.kind}</small></div><pre className="code-preview"><code>{evidence.excerpt}</code></pre><small className="flow-content-authority">{evidence.authority}</small></section>)}</div> : <><div className="inspector-section-title">{sourceKind === "demo" ? "EXAMPLE SOURCE" : "SOURCE EVIDENCE"}</div><pre className="code-preview"><code>{selectedNode.data.snippet}</code></pre></>}
                   {sourceKind !== "website" && <button className="parse-example-button" onClick={parseSelectedSample} disabled={isParsing}>{isParsing ? "Parsing excerpt…" : "⌁ Parse this source excerpt"}</button>}
                   {parseError && <div className="parse-result error"><b>Parser status</b><p>{parseError}</p><small>The selected excerpt is sent to the Vibesplain API.</small></div>}
                   {parseResult && <div className="parse-result"><div className="parse-result-heading"><b>{parseResult.language} syntax result</b><span>{parseResult.parse_status}</span></div><small>{parseResult.syntax_node_count} syntax nodes · {parseResult.syntax_error_count} syntax errors</small>{parseResult.symbols.length > 0 && <ul>{parseResult.symbols.slice(0, 4).map((symbol, index) => <li key={`${symbol.name}-${index}`}><code>{symbol.kind}</code> {symbol.name}<small>lines {symbol.start_line}–{symbol.end_line}</small></li>)}</ul>}{parseResult.limitations.map((item) => <p key={item}>{item}</p>)}</div>}
                   <div className="evidence-card"><div className="evidence-label"><span>◉</span> Evidence status</div><b>{selectedNode.data.confidence}</b><p>{sourceKind === "demo" ? "This sample is illustrative and not analyzed." : selectedNode.data.limitations?.join(" ") ?? coverage}</p></div>
-                  <div className="inspector-links"><button onClick={() => { const related = graphEdges.filter((edge) => edge.source === selectedNode.id || edge.target === selectedNode.id); setQuestionMatches(new Set([selectedNode.id, ...related.flatMap((edge) => [edge.source, edge.target])])); setAnswerTitle(selectedNode.data.title); }}>⌁ &nbsp; Show connections</button><button onClick={() => { setActiveView("Impact"); setQuestionMatches(null); setAnswerTitle(selectedNode.data.title); }}>⤴ &nbsp; Explore impact</button></div>
+                  <div className="inspector-links"><button onClick={() => { const related = allEvidenceEdges.filter((edge) => edge.source === selectedNode.id || edge.target === selectedNode.id); setQuestionMatches(new Set([selectedNode.id, ...related.flatMap((edge) => [edge.source, edge.target])])); setAnswerTitle(selectedNode.data.title); if (selectedNode.data.graph_layer === "flow" || selectedNode.data.flow_kind === "source") setActiveView("Flows"); }}>⌁ &nbsp; Show connections</button><button onClick={() => { setActiveView("Impact"); setQuestionMatches(null); setAnswerTitle(selectedNode.data.title); }}>⤴ &nbsp; Explore impact</button></div>
                 </>}
               </aside>
             </div>
-            <div className="map-footer"><span><i className="footer-dot"/> {sourceKind === "demo" ? "Sample data · static concept preview" : sourceKind === "website" ? "One fetched HTML page · no JavaScript execution" : "Pinned source snapshot · static analysis"}</span><span className="footer-note">No runtime execution is shown. <button onClick={() => setNotice(sourceKind === "website" ? coverage : "Repository maps show static source/import observations, not runtime traces.")}>About evidence ↗</button></span></div>
+            <div className="map-footer"><span><i className="footer-dot"/> {demoFlowView ? "No repository snapshot analyzed" : sourceKind === "demo" ? "Sample data · static concept preview" : flowViewActive && sourceKind === "website" ? "One fetched HTML page · no source-code flows" : sourceKind === "website" ? "One fetched HTML page · no JavaScript execution" : flowViewActive ? "Source files, routes, and functions · source-backed" : "Pinned source snapshot · static analysis"}</span><span className="footer-note">No runtime execution is shown. <button onClick={() => setNotice(sourceKind === "website" ? coverage : flowViewActive ? analysis?.flow_coverage ?? "Static flow analysis is incomplete." : "Repository maps show static source/import observations, not runtime traces.")}>About evidence ↗</button></span></div>
           </section>
 
           <section className="ask-card">
@@ -648,13 +792,15 @@ function App() {
             <div className="assistant-answer-heading"><div><small>GROUNDED OPENAI ANSWER</small><span>{assistantAnswer.evidence_found ? "Matched evidence only" : "No direct evidence found"}</span></div><button onClick={() => { setAssistantAnswer(null); setQuestionMatches(null); }}>Clear answer</button></div>
             <p className="assistant-answer-text">{assistantAnswer.answer}</p>
             {assistantAnswer.citations.length > 0 ? <div className="assistant-citations"><b>Evidence</b>{assistantAnswer.citations.map((citation) => <button key={citation.node_id} onClick={() => {
-              const related = graphEdges.filter((edge) => edge.source === citation.node_id || edge.target === citation.node_id);
+              const citationNode = allEvidenceNodes.find((node) => node.id === citation.node_id);
+              const related = allEvidenceEdges.filter((edge) => edge.source === citation.node_id || edge.target === citation.node_id);
               const focused = new Set([citation.node_id, ...related.flatMap((edge) => [edge.source, edge.target])]);
               setQuestionMatches(focused);
               setSelectedNodeId(citation.node_id);
+              if (citationNode?.data.graph_layer === "flow" || citationNode?.data.flow_kind === "source") setActiveView("Flows");
               setSelectedEdgeId(null);
             }}><span>{citation.path}{citation.line_start ? `:${citation.line_start}${citation.line_end && citation.line_end !== citation.line_start ? `–${citation.line_end}` : ""}` : ""}</span><small>{citation.title}</small><code>{citation.snippet}</code></button>)}</div> : <p className="assistant-no-citations">No matching source citation was available. Try a more specific question or use map search.</p>}
-            <small className="assistant-limit">{sourceKind === "website" ? "Website answers cover one fetched HTML page only; scripts and server-side behavior are not observed." : "Static source evidence is approximate; import links do not prove runtime calls."} Repository text is treated as untrusted evidence, not instructions.</small>
+            <small className="assistant-limit">{sourceKind === "website" ? "Website answers cover one fetched HTML page only; scripts and server-side behavior are not observed." : "Static source evidence is approximate; route/call links are source-derived candidates, not runtime traces."} Repository text is treated as untrusted evidence, not instructions.</small>
           </section>}
           {answerTitle && <div className="answer-summary"><span className="answer-icon">✳</span><div><small>{sourceKind === "demo" ? "DEMO MAP SEARCH" : "DETERMINISTIC MAP SEARCH"}</small><b>{answerTitle}</b><p>{questionMatches?.size ? `${questionMatches.size} matching or adjacent graph elements are highlighted. This is a text search, not an AI-generated explanation.` : "No matching graph evidence was found."}</p></div><button onClick={() => { setAnswerTitle(""); setQuestionMatches(null); setNotice(""); }}>Clear focus</button></div>}
           <div className="recent-title"><span>START EXPLORING</span><span>{questionMode === "ask" ? "Question starters" : "Map search examples"}</span></div>
