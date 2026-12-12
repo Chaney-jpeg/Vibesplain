@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: vibesplain-api
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./apps/api/Dockerfile
+    dockerContext: ./apps/api
+    healthCheckPath: /health
+    envVars:
+      - key: CORS_ALLOWED_ORIGINS
+        fromService:
+          type: web
+          name: vibesplain-web
+          property: host
+
+  - type: web
+    name: vibesplain-web
+    runtime: static
+    rootDir: apps/web
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        fromService:
+          type: web
+          name: vibesplain-api
+          property: host

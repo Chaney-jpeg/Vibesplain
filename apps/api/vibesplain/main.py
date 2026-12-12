@@ -1,4 +1,7 @@
+import os
+
 from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 from starlette.responses import JSONResponse
 
@@ -13,10 +16,26 @@ from vibesplain.analysis.parser import (
 from vibesplain.analysis.repository import analyze_files, analyze_github_repository
 from vibesplain.analysis.website import inspect_website
 
+
+def _configured_cors_origins() -> list[str]:
+    origins = []
+    for value in os.getenv("CORS_ALLOWED_ORIGINS", "*").split(","):
+        origin = value.strip()
+        if origin:
+            origins.append(origin if "://" in origin or origin == "*" else f"https://{origin}")
+    return origins
+
+
 app = FastAPI(
     title="Vibesplain API",
     description="Evidence-backed codebase understanding and visualization.",
     version="0.1.0",
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_configured_cors_origins(),
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
