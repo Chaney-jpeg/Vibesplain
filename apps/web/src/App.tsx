@@ -15,6 +15,10 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 
+const apiBaseUrl = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, "") ?? "";
+const apiUrl = (path: string) =>
+  `${apiBaseUrl && !apiBaseUrl.startsWith("http") ? "https://" : ""}${apiBaseUrl}${path}`;
+
 type DemoNodeData = {
   title: string;
   type: string;
@@ -377,7 +381,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    fetch("/api/v1/languages")
+    fetch(apiUrl("/api/v1/languages"))
       .then((response) => (response.ok ? response.json() : Promise.reject(new Error("Language status unavailable"))))
       .then((result: LanguageCapabilities) => setCapabilities(result))
       .catch(() => setCapabilities(null));
@@ -498,7 +502,7 @@ function App() {
     setQuestionMatches(null);
     try {
       const evidenceGraph = assistantEvidenceGraph(analysis, value);
-      const response = await fetch("/api/v1/assistant/ask", {
+      const response = await fetch(apiUrl("/api/v1/assistant/ask"), {
         method: "POST",
         cache: "no-store",
         headers: {
@@ -551,7 +555,7 @@ function App() {
     }
     setIsAnswering(true);
     try {
-      const response = await fetch("/api/v1/assistant/session", {
+      const response = await fetch(apiUrl("/api/v1/assistant/session"), {
         method: "POST",
         cache: "no-store",
         headers: {
@@ -584,7 +588,7 @@ function App() {
     setAssistantAnswer(null);
     if (!token) return;
     try {
-      const response = await fetch("/api/v1/assistant/session", {
+      const response = await fetch(apiUrl("/api/v1/assistant/session"), {
         method: "DELETE",
         cache: "no-store",
         headers: { "x-vibesplain-session-token": token },
@@ -631,7 +635,7 @@ function App() {
     setIsConnecting(true);
     setInputError("");
     try {
-      const response = await fetch(`/api/v1/analysis/${inputMode}`, {
+      const response = await fetch(apiUrl(`/api/v1/analysis/${inputMode}`), {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url }),
@@ -678,7 +682,7 @@ function App() {
     setParseError("");
     setParseResult(null);
     try {
-      const response = await fetch("/api/v1/analysis/parse-file", {
+      const response = await fetch(apiUrl("/api/v1/analysis/parse-file"), {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ path: selectedNode.data.path, content: selectedNode.data.snippet }),
