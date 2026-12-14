@@ -82,7 +82,7 @@ const initialEdges: EvidenceEdge[] = [
 ];
 
 const nodeTypes: NodeTypes = { service: ServiceNode };
-const MAP_FIT_OPTIONS = { padding: 0.08, maxZoom: 5 };
+const MAP_FIT_OPTIONS = { padding: 0.14, maxZoom: 1.5 };
 const starterQuestions = [
   "What happens after checkout?",
   "How does sign-in reach order creation?",
