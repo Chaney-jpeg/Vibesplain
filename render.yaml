@@ -1,3 +1,4 @@
+
 services:
   - type: web
     name: vibesplain-api
@@ -13,7 +14,7 @@ services:
         fromService:
           type: web
           name: vibesplain-web
-          property: host
+          envVarKey: RENDER_EXTERNAL_HOSTNAME
 
   - type: web
     name: vibesplain-web
@@ -26,4 +27,4 @@ services:
         fromService:
           type: web
           name: vibesplain-api
-          property: host
+          envVarKey: RENDER_EXTERNAL_HOSTNAME
