@@ -46,6 +46,10 @@ uvicorn vibesplain.main:app --reload --port 8000
 
 In another terminal, run the web client with `cd apps/web && npm install && npm run dev`. Its default proxy target is `http://localhost:8000`.
 
+## Deploy on Render
+
+Create a Render Blueprint from this repository and deploy `render.yaml`. It provisions the API and static web app, configures the API health check and cross-origin access, and connects the web app to the API. The API uses Render's assigned port. The free API service may take a short time to wake after inactivity.
+
 ## Accuracy and safety boundaries
 
 - Imported repository code is data. The analyzer never executes it, installs dependencies, or invokes scripts.

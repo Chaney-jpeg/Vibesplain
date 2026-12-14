@@ -1,4 +1,7 @@
+import os
+
 from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 from starlette.responses import JSONResponse
 
@@ -18,6 +21,15 @@ app = FastAPI(
     description="Evidence-backed codebase understanding and visualization.",
     version="0.1.0",
 )
+
+frontend_host = os.environ.get("FRONTEND_HOST", "").strip()
+if frontend_host:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[f"https://{frontend_host}"],
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Content-Type", "x-openai-api-key", "x-vibesplain-session-token"],
+    )
 
 
 @app.get("/", tags=["operations"])

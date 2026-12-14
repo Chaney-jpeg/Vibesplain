@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: vibesplain-api
+    runtime: docker
+    plan: free
+    rootDir: apps/api
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: VIBESPLAIN_ENV
+        value: production
+      - key: FRONTEND_HOST
+        fromService:
+          type: web
+          name: vibesplain-web
+          property: host
+
+  - type: web
+    name: vibesplain-web
+    runtime: static
+    rootDir: apps/web
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_HOST
+        fromService:
+          type: web
+          name: vibesplain-api
+          property: host
