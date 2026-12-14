@@ -17,3 +17,25 @@
 @media(max-width:700px){.connect-backdrop{padding:10px}.connect-dialog{padding:16px}.connect-actions button{padding:9px 10px}}
 .ask-card{display:grid;gap:9px}.ask-heading{display:flex;align-items:center;gap:10px}.ask-heading .ask-copy{flex:1}.question-modes{display:flex;gap:3px;padding:3px;border:1px solid #303a32;border-radius:5px;background:#111613}.question-modes button{border:0;border-radius:3px;background:transparent;color:#929d94;padding:6px 8px;font-size:8px}.question-modes button.selected{background:#263229;color:#dce9de}.question-form{display:flex;align-items:center;gap:8px}.question-form .prompt-box{margin-left:0;max-width:none}.forget-key-button{border:0;background:transparent;color:#a8d7b1;font-size:8px;white-space:nowrap}.assistant-error{margin-top:8px;border:1px solid #63443d;border-radius:5px;background:#241a18;padding:8px 10px;display:flex;align-items:center;gap:8px;color:#efb6a8;font-size:9px}.assistant-error button{margin-left:auto;border:0;background:transparent;color:#d7a99e}.assistant-answer{margin-top:8px;border:1px solid #38473c;background:#19211b;border-radius:6px;padding:11px 12px}.assistant-answer-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.assistant-answer-heading>div{display:flex;align-items:center;gap:8px}.assistant-answer-heading small{font-size:7px;letter-spacing:.9px;color:#99ad9c}.assistant-answer-heading span{border:1px solid #35443a;border-radius:4px;padding:3px 5px;color:#b5c8b8;font-size:8px}.assistant-answer-heading>button{border:1px solid #3b473e;border-radius:4px;background:#202822;padding:5px 7px;font-size:8px}.assistant-answer-text{margin:9px 0;color:#d2ded4;font-size:10px;line-height:1.6;white-space:pre-wrap}.assistant-citations{display:grid;gap:5px}.assistant-citations>b{font-size:8px;color:#afc3b2}.assistant-citations>button{text-align:left;border:1px solid #303b33;border-radius:4px;background:#151b17;padding:7px;color:#c5d2c7}.assistant-citations>button span,.assistant-citations>button small,.assistant-citations>button code{display:block}.assistant-citations>button span{font-size:9px;color:#cce5d0;overflow-wrap:anywhere}.assistant-citations>button small{margin-top:2px;color:#87958a;font-size:8px}.assistant-citations>button code{margin-top:5px;color:#9da99f;font-size:8px;white-space:pre-wrap;overflow-wrap:anywhere}.assistant-citations>button:hover{border-color:#64766a}.assistant-no-citations{color:#b4a884;font-size:9px}.assistant-limit{display:block;margin-top:8px;color:#849087;font-size:8px;line-height:1.5}.connect-dialog form label.privacy-consent{display:flex;align-items:flex-start;gap:8px;margin:12px 0 0;color:#cbd6cc;font-size:9px;line-height:1.5}.connect-dialog form label.privacy-consent input[type=checkbox]{width:13px;height:13px;flex:none;margin:1px 0 0;padding:0}
 @media(max-width:900px){.ask-heading{align-items:flex-start;flex-wrap:wrap}.question-modes{margin-left:38px}.question-form{flex-wrap:wrap}.question-form .prompt-box{flex-basis:100%}.prompt-hint{margin-left:0}}
+
+
+/* Let the system graph use the available snapshot workspace instead of
+   remaining constrained to the original compact preview height. */
+.graph-layout {
+  min-height: clamp(560px, calc(100vh - 350px), 920px);
+  grid-template-rows: minmax(0, 1fr);
+}
+.map-canvas {
+  height: auto;
+  min-height: 100%;
+}
+.map-canvas > .react-flow {
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+}
+@media (max-width: 900px) {
+  .graph-layout {
+    min-height: clamp(520px, calc(100vh - 300px), 760px);
+  }
+}
