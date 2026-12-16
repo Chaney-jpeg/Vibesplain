@@ -15,6 +15,12 @@ from vibesplain.analysis.flows import (
     extract_flow_evidence,
     flow_capability,
 )
+from vibesplain.analysis.variables import (
+    EMPTY_VARIABLE_EVIDENCE,
+    VariableEvidence,
+    extract_variable_evidence,
+    variable_capability,
+)
 from vibesplain.languages.catalog import LanguageSpec, detect_language
 
 MAX_SOURCE_BYTES = 1_000_000
@@ -90,6 +96,7 @@ class ParseResult:
     routes: tuple[RouteEvidence, ...]
     flow_truncated: bool
     limitations: tuple[str, ...]
+    variables: VariableEvidence = EMPTY_VARIABLE_EVIDENCE
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -99,6 +106,7 @@ class ParseResult:
             "flow_symbols": [item.to_dict() for item in self.flow_symbols],
             "calls": [item.to_dict() for item in self.calls],
             "routes": [item.to_dict() for item in self.routes],
+            "variables": self.variables.to_dict(),
         }
 
 
@@ -221,6 +229,10 @@ def parse_source(path: str, content: str) -> ParseResult:
     if flow_truncated:
         limitations.append("Static flow extraction reached a per-file evidence limit; additional relations may be omitted.")
 
+    variables = extract_variable_evidence(tree.root_node, source, spec.id)
+    if variables.truncated:
+        limitations.append("Variable extraction reached a per-file evidence limit; additional bindings may be omitted.")
+
     return ParseResult(
         path=safe_path,
         language=spec.label,
@@ -236,6 +248,7 @@ def parse_source(path: str, content: str) -> ParseResult:
         routes=routes,
         flow_truncated=flow_truncated,
         limitations=tuple(limitations),
+        variables=variables,
     )
 
 
@@ -261,6 +274,7 @@ def language_capabilities() -> list[dict[str, object]]:
                 "structural_analysis": "syntax-and-generic-declarations" if available else "unavailable",
                 "resolution": "candidate-local-imports" if available else "unavailable",
                 "flows": flow_capability(spec.id),
+                "variables": variable_capability(spec.id),
             }
         )
     return results

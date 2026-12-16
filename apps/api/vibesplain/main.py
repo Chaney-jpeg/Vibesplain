@@ -1,4 +1,7 @@
 import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +24,21 @@ app = FastAPI(
     description="Evidence-backed codebase understanding and visualization.",
     version="0.1.0",
 )
+
+MAX_CONCURRENT_ANALYSES = max(1, int(os.environ.get("MAX_CONCURRENT_ANALYSES", "4") or "4"))
+_analysis_slots = threading.BoundedSemaphore(MAX_CONCURRENT_ANALYSES)
+
+
+@contextmanager
+def analysis_slot() -> Iterator[None]:
+    """Bound concurrent CPU-heavy analyses per process; excess requests get HTTP 429."""
+    if not _analysis_slots.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="The analysis service is busy. Try again in a moment.")
+    try:
+        yield
+    finally:
+        _analysis_slots.release()
+
 
 frontend_host = os.environ.get("FRONTEND_HOST", "").strip()
 if frontend_host:
@@ -163,11 +181,12 @@ def analyze_file(request: ParseFileRequest) -> dict[str, object]:
 def analyze_uploaded_files(request: AnalyzeFilesRequest) -> dict[str, object]:
     """Analyze selected text files without executing or installing repository code."""
     try:
-        return analyze_files(
-            [(item.path, item.content) for item in request.files],
-            source_kind="upload",
-            source_label=request.label,
-        )
+        with analysis_slot():
+            return analyze_files(
+                [(item.path, item.content) for item in request.files],
+                source_kind="upload",
+                source_label=request.label,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -176,7 +195,8 @@ def analyze_uploaded_files(request: AnalyzeFilesRequest) -> dict[str, object]:
 def analyze_github(request: AnalyzeGitHubRequest) -> dict[str, object]:
     """Import a public GitHub repository at a pinned commit and analyze source files."""
     try:
-        return analyze_github_repository(request.url)
+        with analysis_slot():
+            return analyze_github_repository(request.url)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
