@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import posixpath
 import re
 import zipfile
 from collections import Counter
 from pathlib import PurePosixPath
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -19,6 +21,7 @@ from vibesplain.analysis.parser import (
     UnsupportedLanguageError,
     parse_source,
 )
+from vibesplain.analysis.variable_graph import build_variable_graph
 from vibesplain.languages.catalog import detect_language
 
 MAX_FILES = 250
@@ -26,6 +29,7 @@ MAX_FILE_BYTES = 1_000_000
 MAX_TOTAL_BYTES = 10_000_000
 MAX_ARCHIVE_BYTES = 25_000_000
 MAX_ARCHIVE_ENTRIES = 2_000
+MAX_ANALYSIS_SECONDS = 60
 MAX_REPOSITORY_FLOW_SYMBOLS = 2_000
 MAX_REPOSITORY_FLOW_ROUTES = 1_000
 MAX_REPOSITORY_FLOW_EDGES = 4_000
@@ -51,6 +55,18 @@ def _safe_path(path: str) -> str:
     return str(candidate)
 
 
+_SENSITIVE_NAME = re.compile(
+    r"(^|/)(credentials?(\.[\w-]+)*|secrets?(\.[\w-]+)*|service[-_]?account[\w.-]*\.json|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?"
+    r"|[\w.-]+\.(pem|key|p12|pfx|jks|keystore|tfvars|tfstate|kdbx))$",
+    re.IGNORECASE,
+)
+
+
+def is_sensitive_path(path: str) -> bool:
+    """Filenames that usually hold credentials; they are never read, shown, or sent to a model."""
+    return bool(_SENSITIVE_NAME.search(path))
+
+
 def _candidate_module_names(expression: str) -> list[str]:
     names = re.findall(r"['\"]([^'\"]+)['\"]", expression)
     if names:
@@ -73,7 +89,15 @@ def _resolve_local_import(importer: str, expression: str, paths: set[str]) -> st
         item = item.split(":")[0].split("#")[0]
         if not item or item.startswith(("http://", "https://", "@")):
             continue
-        base = (parent / item) if item.startswith(".") else PurePosixPath(item)
+        python_relative = re.fullmatch(r"(\.+)([A-Za-z_][\w.]*)", item)
+        if python_relative:
+            # ``from .pkg.mod import x``: one dot is the importer's package, each extra dot goes up one level.
+            package = parent
+            for _ in range(len(python_relative.group(1)) - 1):
+                package = package.parent
+            base = package / python_relative.group(2).replace(".", "/")
+        else:
+            base = (parent / item) if item.startswith(".") else PurePosixPath(item)
         normalized = posixpath.normpath(str(base))
         if normalized.startswith(("../", "/")) or normalized in {".", ".."}:
             continue
@@ -114,7 +138,9 @@ def analyze_files(
     source_label: str,
     revision: str | None = None,
     unsupported_files_excluded: int = 0,
+    intake_exclusions: dict[str, int] | None = None,
 ) -> dict[str, object]:
+    exclusions: Counter[str] = Counter(intake_exclusions or {})
     normalized: dict[str, str] = {}
     total_bytes = 0
     for raw_path, content in files:
@@ -124,10 +150,14 @@ def analyze_files(
         if detect_language(path) is None:
             unsupported_files_excluded += 1
             continue
+        if is_sensitive_path(path):
+            exclusions["sensitive_filename"] += 1
+            continue
         if len(normalized) >= MAX_FILES:
             raise ValueError(f"Analysis is limited to {MAX_FILES} files per snapshot")
         encoded_size = len(content.encode("utf-8"))
         if encoded_size > MAX_FILE_BYTES:
+            exclusions["over_file_size_limit"] += 1
             continue
         total_bytes += encoded_size
         if total_bytes > MAX_TOTAL_BYTES:
@@ -144,6 +174,8 @@ def analyze_files(
     languages: Counter[str] = Counter()
     file_results: dict[str, dict[str, object]] = {}
     skipped = 0
+    deadline = monotonic() + MAX_ANALYSIS_SECONDS
+    time_limited = False
 
     for path, content in sorted(normalized.items()):
         spec = detect_language(path)
@@ -151,6 +183,9 @@ def analyze_files(
             continue
         languages[spec.label] += 1
         try:
+            if monotonic() > deadline:
+                time_limited = True
+                raise ParserUnavailableError("Analysis time budget exhausted")
             result = parse_source(path, content).to_dict()
             parse_state = str(result["parse_status"])
             symbols = result["symbols"]
@@ -159,9 +194,11 @@ def analyze_files(
             calls = result.get("calls", [])
             routes = result.get("routes", [])
             flow_truncated = bool(result.get("flow_truncated", False))
+            variables = result.get("variables", {})
         except (UnsupportedLanguageError, ParserUnavailableError, ValueError):
             parse_state, symbols, imports = "recognized", [], []
             flow_symbols, calls, routes, flow_truncated = [], [], [], False
+            variables = {}
             skipped += 1
         lines = content.splitlines()
         snippet = "\n".join(lines[:12])[:700]
@@ -196,9 +233,11 @@ def analyze_files(
             "calls": calls,
             "routes": routes,
             "flow_truncated": flow_truncated,
+            "variables": variables,
         }
 
     file_ids = {path: str(value["id"]) for path, value in file_results.items()}
+    import_targets: dict[str, list[tuple[str, str]]] = {}
     for source_path, result in file_results.items():
         content = str(result["content"])
         cursor = 0
@@ -207,6 +246,7 @@ def analyze_files(
             target_path = _resolve_local_import(source_path, expression, paths)
             if not target_path or target_path not in file_ids:
                 continue
+            import_targets.setdefault(source_path, []).append((expression, target_path))
             line = int(imp.get("start_line") or _line_for_import(expression, content, cursor))
             cursor = content.find(expression, cursor) + len(expression)
             edge_id = f"import:{source_path}:{line}:{target_path}"
@@ -608,9 +648,12 @@ def analyze_files(
             "Ambiguous or unresolved targets are not linked; route prefixes and dynamic dispatch may be unknown."
         ),
         "flow_evidence_truncated": flow_truncated,
+        **build_variable_graph(file_results, import_targets),
         "files_analyzed": len(normalized),
         "files_with_parser_gaps": skipped,
         "unsupported_files_excluded": unsupported_files_excluded,
+        "intake_exclusions": dict(sorted(exclusions.items())),
+        "analysis_time_limited": time_limited,
         "language_counts": dict(sorted(languages.items())),
         "coverage": (
             "Static syntax, import, route, and call evidence. Import edges are local candidates; "
@@ -661,6 +704,10 @@ def _download(url: str, *, accept: str, max_bytes: int) -> bytes:
     ):
         raise ValueError("Refusing to fetch a non-GitHub URL")
     request = Request(url, headers={"Accept": accept, "User-Agent": "Vibesplain/0.1"})
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token and parsed.hostname == "api.github.com":
+        # Unredirected: the credential is sent only to api.github.com, never to a redirect target.
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     opener = build_opener(_GitHubRedirect())
     try:
         with opener.open(request, timeout=12) as response:
@@ -686,7 +733,8 @@ def _github_json(payload: bytes) -> dict[str, object]:
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError("GitHub returned an invalid JSON response") from exc
     if not isinstance(value, dict):
-        raise TypeError("GitHub returned an unexpected response")
+        # ValueError so the API reports HTTP 422 instead of an unhandled 500.
+        raise ValueError("GitHub returned an unexpected response")  # noqa: TRY004
     return value
 
 
@@ -710,6 +758,7 @@ def analyze_github_repository(value: str) -> dict[str, object]:
         raise ValueError("GitHub returned an invalid repository archive") from exc
     files: list[tuple[str, str]] = []
     unsupported_files_excluded = 0
+    exclusions: Counter[str] = Counter()
     entries = bundle.infolist()
     if len(entries) > MAX_ARCHIVE_ENTRIES:
         raise ValueError(f"Repository archive has more than {MAX_ARCHIVE_ENTRIES} entries")
@@ -719,25 +768,35 @@ def analyze_github_repository(value: str) -> dict[str, object]:
             continue
         parts = PurePosixPath(entry.filename).parts
         relative = "/".join(parts[1:])
-        if not relative or len(files) >= MAX_FILES:
+        if not relative:
             continue
         try:
             path = _safe_path(relative)
         except ValueError:
+            exclusions["hidden_or_ignored_path"] += 1
             continue
         if detect_language(path) is None:
             unsupported_files_excluded += 1
             continue
-        if entry.file_size > MAX_FILE_BYTES:
+        if is_sensitive_path(path):
+            exclusions["sensitive_filename"] += 1
             continue
-        total += entry.file_size
-        if total > MAX_TOTAL_BYTES:
-            break
+        if len(files) >= MAX_FILES:
+            exclusions["file_count_limit"] += 1
+            continue
+        if entry.file_size > MAX_FILE_BYTES:
+            exclusions["over_file_size_limit"] += 1
+            continue
+        if total + entry.file_size > MAX_TOTAL_BYTES:
+            exclusions["total_size_limit"] += 1
+            continue
         raw = bundle.read(entry)
         try:
             content = raw.decode("utf-8")
         except UnicodeDecodeError:
+            exclusions["not_utf8"] += 1
             continue
+        total += entry.file_size
         files.append((path, content))
     return analyze_files(
         files,
@@ -745,4 +804,5 @@ def analyze_github_repository(value: str) -> dict[str, object]:
         source_label=f"{owner}/{repository}",
         revision=revision,
         unsupported_files_excluded=unsupported_files_excluded,
+        intake_exclusions=dict(exclusions),
     )

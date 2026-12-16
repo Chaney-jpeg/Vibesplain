@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import threading
@@ -20,7 +21,7 @@ MAX_CONTEXT_NODES = 8
 MAX_CONTEXT_EDGES = 12
 MAX_CONTEXT_CHARS = 12_000
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
-OPENAI_MODEL = "gpt-4o-mini"
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
 _SECRET_ASSIGNMENT = re.compile(
     r"""(?ix)
     \b(password|passwd|secret|token|api[_-]?key|access[_-]?key)\b

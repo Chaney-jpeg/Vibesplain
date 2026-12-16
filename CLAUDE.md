@@ -37,4 +37,4 @@ Read `AGENTS.md`, `README.md`, and relevant docs/code first. Treat `sources/` as
 
 ## Current foundation (verify before relying)
 
-The starter UI currently uses a hard-coded demo map, the API has a health endpoint, and the fixture is small. Repository intake, parser pipeline, graph persistence, background jobs, API data connections, evidence retrieval, and prompt-to-map may not yet be implemented. The demo is not product behavior until it is connected to real analyzed data.
+Implemented: GitHub/website/upload intake, Tree-sitter parsing, file/import graph, static route/call flows, variable data-flow candidates (Python/JS/TS/TSX), deterministic map search, and the optional evidence-grounded OpenAI assistant. Not implemented: PostgreSQL persistence, background workers, private repositories, framework-aware resolution beyond routes. The illustrative demo map is not product behavior; the README's "Current project state" is the verified source of truth.

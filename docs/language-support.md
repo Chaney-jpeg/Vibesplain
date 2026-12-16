@@ -42,6 +42,21 @@ Route nodes preserve literal route text and decorator/annotation/registration ev
 
 The API reports per-language call-pattern and route-convention capability at `/api/v1/languages`. Repository responses report flow coverage and whether evidence limits truncated extraction. Static flows are approximations, never runtime traces.
 
+## Variable data-flow extraction
+
+The Variables view is built by `analysis/variables.py` (per-file evidence) and `analysis/variable_graph.py` (cross-file linking). Supported: Python, JavaScript, TypeScript, TSX (`variables` in `/api/v1/languages`; other languages report `not implemented`).
+
+Per file it records bindings (assignments, destructuring, augmented assignments, `for` targets, JS declarators, parameters), the names and callees each binding reads, call arguments (positional and Python keyword), and returned names, including arrow-function expression bodies. Linking rules:
+
+| Relation | Rule |
+|---|---|
+| `derives from` | A name read on the right-hand side resolves to the latest visible binding in the nearest scope (then enclosing scopes). A binding never reads itself (`x = f(x)` reads the previous `x`). |
+| `passes to f()` | The call target resolves uniquely by name (same file preferred, else exactly one match in the same Python-or-JS group); the argument position or keyword maps to the parameter. |
+| `returned by f()` | Names in `f`'s `return` statements flow to the variable assigned from `f(...)`. |
+| `imported value` | A read name found in a resolved local import expression maps to the single module-level binding of that name in the imported file. |
+
+Limits: attribute/property flows (`self.x`, `obj.field`), aliasing, `import ... as` renames, class constructors, spread arguments, dynamic dispatch, and runtime values are not modeled. Only bindings with at least one relation become nodes; per-file (1,500 bindings) and graph (2,000 nodes / 4,000 edges) caps set `variable_evidence_truncated`.
+
 ## Adding a language
 
 1. Select a maintained grammar from an approved source and check its license, upstream activity, ABI, and extension collisions.
